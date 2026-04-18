@@ -8,7 +8,9 @@ Usage:
 
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import List
 
@@ -17,10 +19,10 @@ OUTER_FENCE_REGEX = re.compile(
 )
 
 # Filenames and paths that almost certainly hold secrets or PII. Compressing
-# them ships raw bytes to the Anthropic API — a third-party data boundary that
-# developers on sensitive codebases cannot cross. detect.py already skips .env
-# by extension, but credentials.md / secrets.txt / ~/.aws/credentials would
-# slip through the natural-language filter. This is a hard refuse before read.
+# them may ship raw bytes to an external LLM backend. detect.py already skips
+# .env by extension, but credentials.md / secrets.txt / ~/.aws/credentials
+# would slip through the natural-language filter. This is a hard refuse before
+# read.
 SENSITIVE_BASENAME_REGEX = re.compile(
     r"(?ix)^("
     r"\.env(\..+)?"
@@ -44,7 +46,7 @@ SENSITIVE_NAME_TOKENS = (
 
 
 def is_sensitive_path(filepath: Path) -> bool:
-    """Heuristic denylist for files that must never be shipped to a third-party API."""
+    """Heuristic denylist for files that must never be shipped to an LLM backend."""
     name = filepath.name
     if SENSITIVE_BASENAME_REGEX.match(name):
         return True
@@ -67,9 +69,104 @@ from .detect import should_compress
 from .validate import validate
 
 MAX_RETRIES = 2
+PROVIDER_CLAUDE = "claude"
+PROVIDER_CODEX = "codex"
+CODEX_ENV_VARS = ("CODEX_THREAD_ID", "CODEX_CI", "CODEX_MANAGED_BY_NPM")
 
 
-# ---------- Claude Calls ----------
+# ---------- LLM Calls ----------
+
+
+def command_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def running_in_codex() -> bool:
+    return any(os.environ.get(name) for name in CODEX_ENV_VARS)
+
+
+def provider_name(provider: str) -> str:
+    if provider == PROVIDER_CODEX:
+        return "Codex"
+    return "Claude"
+
+
+def select_provider() -> str:
+    provider = os.environ.get("CAVEMAN_PROVIDER", "").strip().lower()
+    if provider:
+        if provider not in {PROVIDER_CLAUDE, PROVIDER_CODEX}:
+            raise ValueError("Invalid CAVEMAN_PROVIDER. Use `codex` or `claude`.")
+        if provider == PROVIDER_CODEX and not command_exists("codex"):
+            raise RuntimeError("`codex` CLI not found on PATH.")
+        if provider == PROVIDER_CLAUDE and not (
+            os.environ.get("ANTHROPIC_API_KEY") or command_exists("claude")
+        ):
+            raise RuntimeError(
+                "Claude backend unavailable. Set ANTHROPIC_API_KEY or install `claude`."
+            )
+        return provider
+
+    if running_in_codex() and command_exists("codex"):
+        return PROVIDER_CODEX
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return PROVIDER_CLAUDE
+    if command_exists("claude") and not running_in_codex():
+        return PROVIDER_CLAUDE
+    if command_exists("codex"):
+        return PROVIDER_CODEX
+    if command_exists("claude"):
+        return PROVIDER_CLAUDE
+
+    raise RuntimeError(
+        "No supported backend found. Install `codex` or `claude`, "
+        "or set CAVEMAN_PROVIDER to an available backend."
+    )
+
+
+def call_codex(prompt: str) -> str:
+    output_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="caveman-compress-",
+            suffix=".txt",
+            delete=False,
+        ) as tmp:
+            output_path = Path(tmp.name)
+
+        cmd = ["codex", "exec"]
+        model = os.environ.get("CAVEMAN_MODEL")
+        if model:
+            cmd.extend(["-m", model])
+        cmd.extend([
+            "--color",
+            "never",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "-s",
+            "read-only",
+            "-o",
+            str(output_path),
+            "-",
+        ])
+
+        subprocess.run(
+            cmd,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+
+        text = output_path.read_text(errors="ignore").strip()
+        if not text:
+            raise RuntimeError("Codex call returned empty output.")
+        return strip_llm_wrapper(text)
+    except subprocess.CalledProcessError as e:
+        msg = e.stderr.strip() or e.stdout.strip() or str(e)
+        raise RuntimeError(f"Codex call failed:\n{msg}")
+    finally:
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
 
 
 def call_claude(prompt: str) -> str:
@@ -89,8 +186,12 @@ def call_claude(prompt: str) -> str:
             pass  # anthropic not installed, fall back to CLI
     # Fallback: use claude CLI (handles desktop auth)
     try:
+        cmd = ["claude", "--print"]
+        model = os.environ.get("CAVEMAN_MODEL")
+        if model:
+            cmd.extend(["--model", model])
         result = subprocess.run(
-            ["claude", "--print"],
+            cmd,
             input=prompt,
             text=True,
             capture_output=True,
@@ -99,6 +200,14 @@ def call_claude(prompt: str) -> str:
         return strip_llm_wrapper(result.stdout.strip())
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"Claude call failed:\n{e.stderr}")
+
+
+def call_llm(provider: str, prompt: str) -> str:
+    if provider == PROVIDER_CODEX:
+        return call_codex(prompt)
+    if provider == PROVIDER_CLAUDE:
+        return call_claude(prompt)
+    raise ValueError(f"Unknown provider: {provider}")
 
 
 def build_compress_prompt(original: str) -> str:
@@ -155,6 +264,7 @@ Return ONLY the fixed compressed file. No explanation.
 def compress_file(filepath: Path) -> bool:
     # Resolve and validate path
     filepath = filepath.resolve()
+    provider = select_provider()
     MAX_FILE_SIZE = 500_000  # 500KB
     if not filepath.exists():
         raise FileNotFoundError(f"File not found: {filepath}")
@@ -162,18 +272,19 @@ def compress_file(filepath: Path) -> bool:
         raise ValueError(f"File too large to compress safely (max 500KB): {filepath}")
 
     # Refuse files that look like they contain secrets or PII. Compressing ships
-    # the raw bytes to the Anthropic API — a third-party boundary — so we fail
-    # loudly rather than silently exfiltrate credentials or keys. Override is
-    # intentional: the user must rename the file if the heuristic is wrong.
+    # raw bytes to selected LLM backend, so we fail loudly rather than silently
+    # exfiltrate credentials or keys. Override is intentional: user must rename
+    # file if heuristic is wrong.
     if is_sensitive_path(filepath):
         raise ValueError(
             f"Refusing to compress {filepath}: filename looks sensitive "
             "(credentials, keys, secrets, or known private paths). "
-            "Compression sends file contents to the Anthropic API. "
+            f"Compression sends file contents to {provider_name(provider)}. "
             "Rename the file if this is a false positive."
         )
 
     print(f"Processing: {filepath}")
+    print(f"Using provider: {provider_name(provider)}")
 
     if not should_compress(filepath):
         print("Skipping (not natural language)")
@@ -190,8 +301,8 @@ def compress_file(filepath: Path) -> bool:
         return False
 
     # Step 1: Compress
-    print("Compressing with Claude...")
-    compressed = call_claude(build_compress_prompt(original_text))
+    print(f"Compressing with {provider_name(provider)}...")
+    compressed = call_llm(provider, build_compress_prompt(original_text))
 
     # Save original as backup, write compressed to original path
     backup_path.write_text(original_text)
@@ -218,8 +329,9 @@ def compress_file(filepath: Path) -> bool:
             print("❌ Failed after retries — original restored")
             return False
 
-        print("Fixing with Claude...")
-        compressed = call_claude(
+        print(f"Fixing with {provider_name(provider)}...")
+        compressed = call_llm(
+            provider,
             build_fix_prompt(original_text, compressed, result.errors)
         )
         filepath.write_text(compressed)
